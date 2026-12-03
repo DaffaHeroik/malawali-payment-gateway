@@ -43,8 +43,19 @@ router.get(
       });
     }
 
-    // payload QR: gabungan string QRIS + nominal (Fase 12: TLV EMVCo asli)
-    const payload = `${order.qris || 'QRIS'}|${order.payAmount}|${order.id}`;
+    // payload QR: EMVCo dinamis (statis → tag 01=12 + tag 54 nominal) via qris.service.
+    // Kalau qris-nya kosong / bukan statis (bukan EMVCo), tampil apa adanya — ga ngarang.
+    const qrisSvc = require('../services/qris.service');
+    let payload = String(order.qris || '').trim();
+    if (payload) {
+      try {
+        payload = qrisSvc.staticToDynamic(payload, order.payAmount);
+      } catch (_) {
+        // bukan QRIS statis valid → pakai apa adanya (bisa dinamis dari merchant)
+      }
+    } else {
+      payload = ''; // belum ada QRIS → jangan render QR ngarang "QRIS"
+    }
     const qrDataUrl = await qr.toDataUrl(payload, { size: 260 });
 
     return res.render('pages/pay', {
