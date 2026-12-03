@@ -20,6 +20,16 @@ const mem = {
   apikeys: {}, users: {}, payments: {}, reservations: {}, locks: {}, meta: {}, webhooks: {}, withdraws: {}, logs: {},
 };
 
+/* Mutex proses utk mode memory: transaction di-serialin supaya retry
+   read-modify-write ga diinterleave (semantik sama dgn RTDB server-side
+   transaction untuk 1 proses). */
+let _chain = Promise.resolve();
+function withMtx(run) {
+  const p = _chain.then(run);
+  _chain = p.then(() => {}, () => {});
+  return p;
+}
+
 function pathGet(root, p) {
   let node = root;
   for (const part of p) {
@@ -92,6 +102,30 @@ const fire = {
     await getAdminDb().ref(String(path)).update(partial);
   },
 
+  /* TRANSACTION atomik read-modify-write.
+   * - firebase : ref().transaction(fn) — retry server-side kalau ada
+   *   konflik (data berubah di tengah), commit atomik di server.
+   * - memory   : dengan mutex proses (read → mutasi → write di satu
+   *   critical section, ga diinterleave transaksi lain).
+   * Return: { committed: true, value } | { committed: false }.
+   * fn boleh return undefined/null untuk abort (node tidak berubah). */
+  async transaction(path, fn) {
+    if (MODE === 'memory') {
+      return withMtx(() => {
+        const raw = pathGet(mem, path.split('/'));
+        const v = raw ?? null;
+        const out = fn(v, raw !== undefined);
+        if (out === undefined || out === null) return { committed: false, value: v };
+        pathSet(mem, path.split('/'), out);
+        return { committed: true, value: out };
+      });
+    }
+    const snap = await getAdminDb().ref(String(path)).transaction(fn);
+    return snap && snap.committed
+      ? { committed: true, value: snap.snapshot ? snap.snapshot.val() : undefined }
+      : { committed: false };
+  },
+
   /* Ambil koleksi penuh */
   async collection(name) {
     const v = await this.get(name);
@@ -123,6 +157,8 @@ module.exports = {
   async setPath(p, value) {
     await fire.set(String(p), value === undefined ? null : value);
   },
+  /* Transaction atomik read-modify-write (expose ke caller: deteksi/matching). */
+  async transaction(p, fn) { return fire.transaction(String(p), fn); },
 
   async apikeyIsValid(apikey) { return this.verifyApiKey(apikey); },
 
@@ -163,6 +199,15 @@ module.exports = {
 
   async saveUser(apikey, obj) { await fire.set(`users/${encodeURIComponent(String(apikey).trim())}`, obj); },
   async patchUser(apikey, partial) { await fire.patch(`users/${encodeURIComponent(String(apikey).trim())}`, partial); },
+
+  /* Increment saldo ATOMIK: ref().transaction(read-modify-write) → 2 kredit
+   * koncurrent untuk user yang sama TIDAK kehilangan satu (check-then-set
+   * terpisah bakal bikin 2 write salip). Return saldo akhir. */
+  async addSaldo(apikey, amount) {
+    const p = `users/${encodeURIComponent(String(apikey).trim())}/saldo`;
+    const r = await fire.transaction(p, (cur) => (Number(cur) || 0) + Number(amount));
+    return r.committed ? Number(r.value) : null;
+  },
 
   async getApikeySet() { return fire.collection('apikeys'); },
 
@@ -263,6 +308,16 @@ module.exports = {
   async getReservation(amount) { return fire.get(`payments/__amount_reservations__/${amount}`) || null; },
   async setReservation(amount, obj) { await fire.set(`payments/__amount_reservations__/${amount}`, obj); },
   async delReservation(amount) { await fire.set(`payments/__amount_reservations__/${amount}`, null); },
+  /* Cek + reservasi ATOMIK (ref().transaction): 2 order koncurrent ga bisa
+   * rebut nominal sama — yang kedua auto-retry dgn data segar dan gagal
+   * clean (reserved=true → caller fallback fee acak).
+   * check = fn(cur, isExist) → new value | undefined (abort).
+   * Return: { ok: true, reserved } | { ok: false } (error). */
+  async atomicReservation(amount, check) {
+    const r = await fire.transaction(`payments/__amount_reservations__/${amount}`, check);
+    if (!r.committed) return { ok: false };
+    return { ok: true, reserved: r.value !== undefined && r.value !== null };
+  },
 
   async getLock(key) { return fire.get(`locks/${key}`) || null; },
   async setLock(key, obj) { await fire.set(`locks/${key}`, obj); },

@@ -313,21 +313,29 @@ async function allocateUniqueFee(baseAmount, expiryMs = PAYMENT_EXPIRY_MS) {
   // ke fee acak 1-150 (crypto.randomInt, batas atas eksklusif → +1),
   // acak ulang sampai max percobaan; kalau tetap tidak dapat → null (429
   // UNIQUE_AMOUNT_UNAVAILABLE di pemanggil).
+  //
+  // Cek + reservasi ATOMIK (ref().transaction di RTDB): 2 order koncurrent
+  // ga bisa rebut nominal yang sama — yang kedua auto-retry server-side
+  // dgn data segar dan gagal clean, jadi pindah ke slot acak berikutnya.
   const tryFee = async (fee) => {
     const finalAmount = baseAmount + ACTUAL_FEE_ADMIN + fee;
-    const existing = await store.getReservation(finalAmount);
-    const expired =
-      !existing ||
-      !existing.expires_at ||
-      new Date(existing.expires_at).getTime() <= Date.now();
-    if (existing && !expired) return null; // masih aktif → nominal ini dipakai
-    await store.setReservation(finalAmount, {
-      amount: finalAmount,
-      base_amount: baseAmount,
-      unique_fee: fee,
-      status: 'reserved',
-      expires_at: new Date(Date.now() + expiryMs).toISOString(),
+    const nowMs = Date.now();
+    const expIso = new Date(nowMs + expiryMs).toISOString();
+    const { ok, reserved } = await store.atomicReservation(finalAmount, (cur) => {
+      const expired =
+        !cur ||
+        !cur.expires_at ||
+        new Date(cur.expires_at).getTime() <= nowMs;
+      if (cur && !expired) return undefined; // masih aktif → abort, nominal dipakai
+      return {
+        amount: finalAmount,
+        base_amount: baseAmount,
+        unique_fee: fee,
+        status: 'reserved',
+        expires_at: expIso,
+      };
     });
+    if (!ok || reserved) return null;
     return { finalAmount, uniqueFee: fee, feeAdmin: ACTUAL_FEE_ADMIN };
   };
 
@@ -378,6 +386,19 @@ function buildRouter() {
     windowMs: 60 * 1000, limit: 30,
     standardHeaders: 'draft-7', legacyHeaders: false,
     handler: rateLimitHandler, keyGenerator: clientIpKey,
+  });
+  /* Per-apikey: attacker yang rotasi IP tidak bisa nge-spam create
+     (free-retry order). 15x per menit per apikey sudah jauh melampaui
+     kebutuhan integrasi normal. */
+  const createPerKeyLimiter = rateLimit({
+    windowMs: 60 * 1000, limit: 15,
+    standardHeaders: 'draft-7', legacyHeaders: false,
+    skip: (req) => {
+      const apikey = String(req.query.apikey || req.body?.apikey || '').trim();
+      return !apikey; // tanpa apikey biarin createLimiter IP yang nolak
+    },
+    keyGenerator: (req) => `key:${String(req.query.apikey || req.body?.apikey || '').trim()}`,
+    handler: rateLimitHandler,
   });
 
   /* ── /payment/create ── */
@@ -482,8 +503,8 @@ function buildRouter() {
       res.status(503).json(buildErrorResponse('Gagal membuat transaksi', 'PAYMENT_CREATE_ERROR'));
     }
   };
-  r.get('/payment/create', createLimiter, createHandler);
-  r.post('/payment/create', createLimiter, createHandler);
+  r.get('/payment/create', createLimiter, createPerKeyLimiter, createHandler);
+  r.post('/payment/create', createLimiter, createPerKeyLimiter, createHandler);
 
   /* ── /payment/check ── */
   const checkHandler = async (req, res) => {

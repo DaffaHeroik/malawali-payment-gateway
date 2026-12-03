@@ -24,6 +24,24 @@ const store = require('./legacy/store');
 
 const WEBHOOK_SECRET = String(process.env.LEGACY_WEBHOOK_SECRET || '').trim();
 const ALLOWED_PROVIDERS = new Set(['saweria', 'gopay', 'dana']);
+/* Merchant GoBiz kita (untuk validasi cross-merchant gopay). */
+const GOBIZ_MERCHANT_ID = String(process.env.GOBIZ_MERCHANT_ID || '6287898892793').trim();
+/* Grace window: pembayaran yang tiba setelah order expired tetap dikredit
+   (uang user tidak hangus), dicap paid_after_expiry. */
+const EXPIRY_GRACE_MS = 10 * 60 * 1000;
+/* Timestamp event di luar rentang ini ditolak (anti backdate/forwarddate). */
+const TS_PAST_MAX_MS = 15 * 60 * 1000;
+const TS_FUTURE_MAX_MS = 5 * 60 * 1000;
+/* Rate limit sederhana per-endpoint (in-memory, per-proses). */
+const RL_BUCKETS = new Map();
+function rateLimited(name, limit, windowMs) {
+  const now = Date.now();
+  let b = RL_BUCKETS.get(name);
+  if (!b || now - b.reset >= windowMs) { b = { count: 0, reset: now }; RL_BUCKETS.set(name, b); }
+  b.count += 1;
+  if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+  return b.count > limit;
+}
 
 /* ── util keamanan ── */
 const safeEqual = (a, b) => {
@@ -90,11 +108,38 @@ async function matchPayment({ provider, providerTransactionId, amount, occurredA
     return { matched: false, reason: 'invalid_payload' };
   }
 
-  // klaim trans (unique) — pakai __claims__
+  /* Anti-fake: timestamp event di luar rentang wajar ditolak
+     (attacker tidak bisa backdate occurredAt ke waktu order korban).
+     Events dari masa lalu yang masih wajar (delay poller) di-clamp ke now
+     supaya window order tetap bisa ke-match via grace. */
+  const serverNow = Date.now();
+  let evMs = new Date(occurredAt).getTime();
+  if (!Number.isFinite(evMs)) evMs = serverNow;
+  if (evMs < serverNow - TS_PAST_MAX_MS || evMs > serverNow + TS_FUTURE_MAX_MS) {
+    return { matched: false, reason: 'timestamp_out_of_range' };
+  }
+  if (evMs < serverNow) evMs = serverNow; // clamp ke now
+  occurredAt = new Date(evMs);
+
+  /* Anti cross-merchant: notifikasi GoPay yang mengklaim merchantId asing
+     tidak boleh dikreditkan ke order kita. Poller internal tidak mengirim
+     merchantId (hanya journal merchant kita) → tidak terpengaruh. */
+  if (provider === 'gopay') {
+    const mId = raw && raw.merchantId != null ? String(raw.merchantId) : '';
+    if (mId && mId !== GOBIZ_MERCHANT_ID) {
+      return { matched: false, reason: 'foreign_merchant' };
+    }
+  }
+
+  // klaim trans (unique) — ATOMIK via ref().transaction: 2 push event yang
+  // sama secara koncurrent, cuma 1 yang bisa nulis klaim (yang lain abort
+  // otomatis) → tidak mungkin double-credit.
   const claimKey = `${provider}:${providerTransactionId}`;
-  const claimed = await store.getPath(`__claims__/${encodeURIComponent(claimKey)}`);
-  if (claimed) return { matched: false, reason: 'already_claimed' };
-  await store.setPath(`__claims__/${encodeURIComponent(claimKey)}`, { provider, providerTransactionId, at: occurredAt.toISOString() });
+  const claimPath = `__claims__/${encodeURIComponent(claimKey)}`;
+  const claimRes = await store.transaction(claimPath, (cur) =>
+    cur ? undefined : { provider, providerTransactionId, at: occurredAt.toISOString() }
+  );
+  if (!claimRes.committed) return { matched: false, reason: 'already_claimed' };
 
   const all = await store.pendingPayments();
   const now = occurredAt.getTime();
@@ -112,17 +157,19 @@ async function matchPayment({ provider, providerTransactionId, amount, occurredA
   for (const p of candidates) {
     const created = new Date(p.created_at).getTime();
     const expires = new Date(p.expires_at || created + 10 * 60 * 1000).getTime();
-    if (now < created || now > expires) continue;
+    /* now < created tidak wajar (event lebih tua dari order) → skip.
+       now > expires → TETAP kreditkan dalam grace window (uang user tidak
+       hangus kalau QRIS-nya dibayar beberapa detik setelah expired). */
+    if (now < created) continue;
+    const afterExpiry = now > expires && now <= expires + EXPIRY_GRACE_MS;
 
-    // kreditkan saldo user — final_saldo = saldo sebelum + saldo_added
-    let saldoBefore = 0;
+    // kreditkan saldo user — ATOMIK (addSaldo = ref().transaction):
+    // 2 kredit koncurrent utk user sama tidak kehilangan write.
     let finalSaldo = p.amount;
     if (p.apikey) {
       try {
-        const u = (await store.getUser(p.apikey)) || {};
-        saldoBefore = Number(u.saldo) || 0;
-        finalSaldo = saldoBefore + p.amount;
-        await store.patchUser(p.apikey, { saldo: finalSaldo });
+        const r = await store.addSaldo(p.apikey, p.amount);
+        if (r != null) finalSaldo = r;
       } catch (_) { /* saldo best-effort, jangan matikan matching */ }
     }
 
@@ -134,6 +181,7 @@ async function matchPayment({ provider, providerTransactionId, amount, occurredA
       saldo_added: p.amount,
       final_saldo: finalSaldo,
     };
+    if (afterExpiry) patch.paid_after_expiry = true;
     await store.patchPayment(p.idtrx, patch);
     await store.delReservation(p.amount);
     // catat ke agregat bulanan admin SEBELUM data buyer bisa di-prune.
@@ -154,8 +202,18 @@ async function matchPayment({ provider, providerTransactionId, amount, occurredA
 
     await notifyMerchant(p, provider, providerTransactionId);
     await notifyTelegram(p, provider, providerTransactionId);
+    if (afterExpiry) {
+      try {
+        await store.setPath(`__audit__/paid_after_expiry/${encodeURIComponent(p.idtrx)}`, {
+          at: new Date().toISOString(),
+          provider,
+          providerTransactionId,
+          grace_ms: now - expires,
+        });
+      } catch (_) { /* best effort */ }
+    }
 
-    return { matched: true, orderId: p.idtrx, providerTransactionId };
+    return { matched: true, orderId: p.idtrx, providerTransactionId, afterExpiry };
   }
 
   // ga ada order cocok → bebasin klaim supaya redelivery provider bisa nyoba lagi
@@ -246,15 +304,25 @@ function buildRouter() {
     if (!['saweria', 'gopay', 'dana'].includes(provider)) {
       return res.status(400).json({ ok: false, error: { code: 'unknown_provider', message: 'Provider tidak dikenal.' } });
     }
+    /* Rate limit per IP: webhook valid (poller GoBiz) cuma ~1 push/tx.
+       60/menit/IP menutup spam DoS ke RTDB tanpa ganggu flow normal. */
+    if (rateLimited(`wh:${req.ip || req.socket.remoteAddress}`, 60, 60 * 1000)) {
+      return res.status(429).json({ ok: false, error: { code: 'too_many_requests', message: 'Terlalu banyak webhook.' } });
+    }
     const sig = String(req.get('x-signature') || req.get('x-webhook-signature') || '');
     if (!WEBHOOK_SECRET) {
       return res.status(503).json({ ok: false, error: { code: 'not_configured', message: 'Webhook belum dikonfigurasi (set LEGACY_WEBHOOK_SECRET).' } });
     }
     if (WEBHOOK_SECRET) {
       // fail-closed: secret terpasang → signature WAJIB ada & valid
-      // (HMAC-SHA256 LEGACY_WEBHOOK_SECRET atas JSON body, hex lowercase)
+      // (HMAC-SHA256 LEGACY_WEBHOOK_SECRET atas raw bytes JSON body,
+      //  hex lowercase). Raw bytes (req.rawBody) diprioritaskan supaya
+      // beda whitespace/order field tidak bikin signature reject.
+      const sigInput = req.rawBody
+        ? req.rawBody
+        : Buffer.from(JSON.stringify(req.body || {}));
       if (!sig || !safeEqual(sig.toLowerCase(),
-        crypto.createHmac('sha256', WEBHOOK_SECRET).update(JSON.stringify(req.body || {})).digest('hex'))) {
+        crypto.createHmac('sha256', WEBHOOK_SECRET).update(sigInput).digest('hex'))) {
         return res.status(401).json({ ok: false, error: { code: 'invalid_signature', message: 'Signature tidak valid.' } });
       }
     }
@@ -280,15 +348,15 @@ function buildRouter() {
 
   /* ── /api/listener/push — pembayaran dari APK Malawali Listener ── */
   r.post('/api/listener/push', async (req, res) => {
-    // Auth: APK wajib bawa LEGACY_LISTENER_TOKEN (header x-listener-token).
-    // Kalau token belum dikonfigurasi, fallback ke require userId/apikey valid
-    // di store (prevent credit injection anonim).
+    /* FAIL-CLOSED: LEGACY_LISTENER_TOKEN WAJIB terpasang; tidak ada fallback
+       ke apikey-anonim. Kalau token belum di-set, semua request ditolak. */
     const listenerToken = String(process.env.LEGACY_LISTENER_TOKEN || '').trim();
     const provided = String(req.get('x-listener-token') || req.get('x-api-key') || '').trim();
-    if (listenerToken) {
-      if (!safeEqual(provided, listenerToken)) {
-        return res.status(401).json({ ok: false, error: { code: 'unauthorized', message: 'Listener token tidak valid.' } });
-      }
+    if (!listenerToken || !safeEqual(provided, listenerToken)) {
+      return res.status(401).json({ ok: false, error: { code: 'unauthorized', message: 'Listener token tidak valid.' } });
+    }
+    if (rateLimited(`lpush:${provided}`, 60, 60 * 1000)) {
+      return res.status(429).json({ ok: false, error: { code: 'too_many_requests', message: 'Terlalu banyak permintaan.' } });
     }
 
     const raw = req.body || {};
@@ -317,12 +385,14 @@ function buildRouter() {
   /* ── /cron/detect — sweeper order pending yang sudah lewat TTL ── */
   /* ── /api/pending — daftar order pending (cache 10s) buat go-mutasi-poller ── */
   r.get('/api/pending', async (req, res) => {
+    /* FAIL-CLOSED: LEGACY_LISTENER_TOKEN WAJIB; tanpa token tidak ada akses. */
     const listenerToken = String(process.env.LEGACY_LISTENER_TOKEN || '').trim();
     const provided = String(req.get('x-listener-token') || req.get('x-api-key') || '').trim();
-    if (listenerToken) {
-      if (!safeEqual(provided, listenerToken)) {
-        return res.status(401).json({ ok: false, error: { code: 'unauthorized', message: 'Listener token tidak valid.' } });
-      }
+    if (!listenerToken || !safeEqual(provided, listenerToken)) {
+      return res.status(401).json({ ok: false, error: { code: 'unauthorized', message: 'Listener token tidak valid.' } });
+    }
+    if (rateLimited(`lpend:${provided}`, 30, 60 * 1000)) {
+      return res.status(429).json({ ok: false, error: { code: 'too_many_requests', message: 'Terlalu banyak permintaan.' } });
     }
     const ttl = Math.min(30000, Math.max(1000, Number(req.query.ttl_ms) || 10000));
     const items = await store.cachedPendingPayments(ttl);
@@ -343,8 +413,10 @@ function buildRouter() {
     const all = await store.pendingPayments();
     for (const p of Object.values(all)) {
       if (!p || p.status !== 'pending') continue;
+      /* Tunggu grace window: pembayaran QRIS yang tiba beberapa detik
+         setelah expires masih boleh match (uang user tidak hangus). */
       const exp = new Date(p.expires_at || p.created_at || 0).getTime();
-      if (exp && exp < now.getTime()) {
+      if (exp && exp < now.getTime() - EXPIRY_GRACE_MS) {
         await store.patchPayment(p.idtrx, { status: 'expired', expired_at: now.toISOString(), stats_recorded: true });
         await store.delReservation(p.amount);
         try { const stats = require('./legacy/stats'); await stats.recordTerminal(p); } catch (_) { /* best-effort */ }

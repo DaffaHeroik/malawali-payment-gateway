@@ -24,8 +24,13 @@ function buildApp() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  /* JSON body (legacy SPA POST pakai JSON) */
-  app.use(express.json({ limit: '1mb' }));
+  /* JSON body (legacy SPA POST pakai JSON). Raw bytes disimpan di
+     req.rawBody — webhook HMAC dihitung atas raw bytes (bukan re-parse,
+     beda whitespace/order field tidak bikin signature reject). */
+  app.use(express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => { req.rawBody = buf; },
+  }));
   app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
   /* CORS: SPA same-origin jadi tidak perlu, tapi izinkan API untuk app lain */
