@@ -491,12 +491,12 @@ function buildRouter() {
     res.json({ ok: true, data: report });
   });
 
-  /* ── /cron/retention — retensi 30 hari buyer + agregat profit bulanan admin.
+  /* ── /cron/retention — retensi 1 tahun buyer + agregat profit bulanan admin.
      Auth sama dengan /cron/detect (secret = LEGACY_WEBHOOK_SECRET).
        ?action=migrate (sekali jalan, chunked): record stats semua record lama
        yang belum ber-flag + agregasi riwayat withdraws lama
        ?action=run   (repetitif, tiap hari): hapus payments/withdraws terminal
-       yang >30 hari (sudah di-guarantee tercatat stats lebih dulu) */
+       yang >1 tahun (sudah di-guarantee tercatat stats lebih dulu) */
   r.get('/cron/retention', async (req, res) => {
     const secret = String(req.query.secret || req.get('x-cron-secret') || '');
     if (!WEBHOOK_SECRET) {

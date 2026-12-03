@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Retensi 30 hari (buyer) + agregat profit bulanan (admin).
+ * Retensi 1 tahun (buyer) + agregat profit bulanan (admin).
  *
  * Prinsip: angka admin (meta/stats/months) TIDAK pernah dihapus —
  * data buyer (payments/withdraws) yang di-prune. Sebelum hapus, record
@@ -17,13 +17,13 @@
  *     - &wipe=1  : set meta/stats/months=null diawal (reset agregat)
  *     - agregasi riwayat withdraws (flag meta/withdraws_stats_done)
  *   action=run (repetitif, cursor terpisah): hapus record terminal
- *     >30 hari (record dulu, atomik) + prune list withdraws >30 hari.
+ *     >1 tahun (record dulu, atomik) + prune list withdraws >1 tahun.
  */
 
 const store = require('./store');
 const stats = require('./stats');
 
-const RETENTION_DAYS = 30;
+const RETENTION_DAYS = 365;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const TERMINAL = new Set(['paid', 'expired', 'cancelled', 'deleted']);
