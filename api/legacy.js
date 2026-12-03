@@ -388,10 +388,11 @@ function buildRouter() {
     handler: rateLimitHandler, keyGenerator: clientIpKey,
   });
   /* Per-apikey: attacker yang rotasi IP tidak bisa nge-spam create
-     (free-retry order). 15x per menit per apikey sudah jauh melampaui
-     kebutuhan integrasi normal. */
+     (free-retry order). 30x per menit per apikey = muat burst legit
+     (20 order koncurrent 1 merchant masih masuk), jauh melampaui
+     kebutuhan integrasi normal. DoS tetap ditahan createLimiter (per IP). */
   const createPerKeyLimiter = rateLimit({
-    windowMs: 60 * 1000, limit: 15,
+    windowMs: 60 * 1000, limit: 30,
     standardHeaders: 'draft-7', legacyHeaders: false,
     skip: (req) => {
       const apikey = String(req.query.apikey || req.body?.apikey || '').trim();
