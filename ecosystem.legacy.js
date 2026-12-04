@@ -32,6 +32,10 @@ module.exports = {
         LEGACY_LISTENER_TOKEN:
           process.env.LEGACY_LISTENER_TOKEN ||
           readEnv('/root/hero-secrets/malawali-listener-token.txt'),
+        /* Notif payment ke user via bot resmi @heroikzre_paymentgateawaybot */
+        MALAWALI_TG_BOT_TOKEN:
+          process.env.MALAWALI_TG_BOT_TOKEN ||
+          readEnv('/root/hero-secrets/malawali-tg-bot-token.txt'),
       },
     },
   ],

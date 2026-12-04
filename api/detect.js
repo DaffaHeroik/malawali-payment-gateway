@@ -202,6 +202,9 @@ async function matchPayment({ provider, providerTransactionId, amount, occurredA
 
     await notifyMerchant(p, provider, providerTransactionId);
     await notifyTelegram(p, provider, providerTransactionId);
+    // notifikasi user pemilik apikey via bot resmi @heroikzre_paymentgateawaybot
+    // (fire-and-forget: ga boleh nyangkut flow credit)
+    notifyUserTelegram(p, provider, providerTransactionId, finalSaldo, afterExpiry).catch(() => {});
     if (afterExpiry) {
       try {
         await store.setPath(`__audit__/paid_after_expiry/${encodeURIComponent(p.idtrx)}`, {
@@ -273,6 +276,35 @@ async function notifyMerchant(payment, provider, providerTransactionId) {
       } catch (e) { console.log(`[notifyMerchant] GAGAL ${key} (idtrx=${payment.idtrx}): ${e && e.message}`); }
     }
   } catch (_) { /* non-critical */ }
+}
+
+/* ── notifikasi Telegram ke USER pemilik apikey (bot resmi Malawali) ── */
+async function notifyUserTelegram(payment, provider, providerTransactionId, finalSaldo, paidAfterExpiry) {
+  try {
+    const token = String(process.env.MALAWALI_TG_BOT_TOKEN || '').trim();
+    if (!token) return;
+    const u = await store.getUser(payment.apikey);
+    if (!u) return;
+    /* User diregistrasi via bot @heroikzre_paymentgateawaybot → field
+       `tele_id`. Field lama `telegram`/`telegram_id` tetap dibaca. */
+    const cid = String(u.tele_id || u.telegram || u.telegram_id || '').trim();
+    if (!/^\d+$/.test(cid)) return;
+    const saldoText = Number.isFinite(Number(finalSaldo)) ? `Saldo sekarang: Rp ${Number(finalSaldo).toLocaleString('id-ID')}\n` : '';
+    const text =
+      `✅ Pembayaran Diterima\n` +
+      `Nominal: Rp ${Number(payment.amount).toLocaleString('id-ID')}\n` +
+      `Provider: ${provider}\n` +
+      `IDTRX: ${payment.idtrx}\n` +
+      saldoText +
+      `Status: paid${paidAfterExpiry ? ' (setelah expired, tetap dikredit)' : ''}`;
+    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: cid, text, disable_notification: false }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) console.log(`[notifyUserTelegram] TG reject chat=${cid}: ${j.description}`);
+  } catch (e) { /* non-critical */ console.log(`[notifyUserTelegram] GAGAL: ${e && e.message}`); }
 }
 
 /* ── notifikasi Telegram owner (best effort) ── */
