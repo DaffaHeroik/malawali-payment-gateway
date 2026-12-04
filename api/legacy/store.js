@@ -310,9 +310,9 @@ module.exports = {
   async delReservation(amount) { await fire.set(`payments/__amount_reservations__/${amount}`, null); },
   /* Cek + reservasi ATOMIK (ref().transaction): 2 order koncurrent ga bisa
    * rebut nominal sama — yang kedua auto-retry dgn data segar dan gagal
-   * clean (reserved=true → caller fallback fee acak).
+   * clean (abort → caller fallback fee acak).
    * check = fn(cur, isExist) → new value | undefined (abort).
-   * Return: { ok: true, reserved } | { ok: false } (error). */
+   * Return: { ok: true } (slot berhasil di-reservasi) | { ok: false } (abort slot aktif / error). */
   async atomicReservation(amount, check) {
     const r = await fire.transaction(`payments/__amount_reservations__/${amount}`, check);
     if (!r.committed) return { ok: false };

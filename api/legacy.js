@@ -321,7 +321,7 @@ async function allocateUniqueFee(baseAmount, expiryMs = PAYMENT_EXPIRY_MS) {
     const finalAmount = baseAmount + ACTUAL_FEE_ADMIN + fee;
     const nowMs = Date.now();
     const expIso = new Date(nowMs + expiryMs).toISOString();
-    const { ok, reserved } = await store.atomicReservation(finalAmount, (cur) => {
+    const { ok } = await store.atomicReservation(finalAmount, (cur) => {
       const expired =
         !cur ||
         !cur.expires_at ||
@@ -335,7 +335,7 @@ async function allocateUniqueFee(baseAmount, expiryMs = PAYMENT_EXPIRY_MS) {
         expires_at: expIso,
       };
     });
-    if (!ok || reserved) return null;
+    if (!ok) return null; // abort (slot aktif) atau error → coba slot berikutnya
     return { finalAmount, uniqueFee: fee, feeAdmin: ACTUAL_FEE_ADMIN };
   };
 
