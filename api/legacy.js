@@ -91,14 +91,6 @@ async function recentPendingFor(apikey) {
   return recentPendingInfo(items.filter(Boolean), apikey);
 }
 
-async function latestPending(apikey) {
-  return (await recentPendingFor(apikey)).latest;
-}
-
-async function pendingCount(apikey) {
-  return (await recentPendingFor(apikey)).count;
-}
-
 async function generateIdtrx(prefix) {
   const p = sanitizeAlias(prefix) || DEFAULT_INVOICE_ALIAS;
   for (let i = 0; i < 5; i++) {
@@ -421,17 +413,15 @@ function buildRouter() {
 
       if (!(await store.verifyApiKey(apikey))) return res.json(buildErrorResponse('APIKEY tidak valid', 'INVALID_APIKEY'));
 
-      const pendInfo = await recentPendingFor(apikey);
-      if (pendInfo.latest) {
-        return res.json({
-          status: true, creator: CREATOR, code: 'PAYMENT_ALREADY_PENDING',
-          message: 'Masih ada transaksi pending aktif',
-          request_id: requestId,
-          result: { ...buildCreateResponse(pendInfo.latest, req).result },
-        });
-      }
+      /* Anti-dobel: 1 apikey = 1 order pending aktif. Duplikat create
+         mengembalikan order yang sama (idtrx lama), bukan bikin baru.
+         Dibatalkan per Bos 2026-12-05: tiap create = order baru;
+         keunikan nominal antar order pending dijamin server-side oleh
+         atomicReservation (unique fee auto-bump), jadi tidak ada risiko
+         pembayaran salah jatuh. Pembatas tetap: rate limit create
+         (30/mnt/apikey + 30/mnt/IP) + MAX_PENDING_PER_5MIN burst guard. */
 
-      if (pendInfo.count >= MAX_PENDING_PER_5MIN) {
+      if ((await recentPendingFor(apikey)).count >= MAX_PENDING_PER_5MIN) {
         return res.status(429).json(buildErrorResponse(`Maksimal ${MAX_PENDING_PER_5MIN} transaksi pending dalam 5 menit`, 'TOO_MANY_PENDING_PAYMENTS'));
       }
 
