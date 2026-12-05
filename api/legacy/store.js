@@ -315,8 +315,13 @@ module.exports = {
    * Return: { ok: true } (slot berhasil di-reservasi) | { ok: false } (abort slot aktif / error). */
   async atomicReservation(amount, check) {
     const r = await fire.transaction(`payments/__amount_reservations__/${amount}`, check);
-    if (!r.committed) return { ok: false };
-    return { ok: true, reserved: r.value !== undefined && r.value !== null };
+    // Abort di-dalam check() (slot masih aktif) = committed:true + value undefined.
+    // BUG LAMA: return {ok:true} di situ → caller "lolos" pakai slot basi,
+    // 2 order pending to_pay sama → pembayaran Rp100 mana aja bisa salah order.
+    // Sekarang: abort/expired-guard gagal = ok:false → caller retry fee berikutnya.
+    return r.committed && r.value !== undefined && r.value !== null
+      ? { ok: true, reserved: true }
+      : { ok: false, reserved: false };
   },
 
   async getLock(key) { return fire.get(`locks/${key}`) || null; },
